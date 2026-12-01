@@ -131,7 +131,9 @@ class HttpError extends Error {
 async function toHttpError(res) {
   let msg = '';
   try { msg = (await res.json()).message || ''; } catch {}
-  return new HttpError(res.status, msg);
+  const err = new HttpError(res.status, msg);
+  err.rateLimited = res.headers.get('x-ratelimit-remaining') === '0';
+  return err;
 }
 function ghHeaders(extra = {}) {
   const h = { Accept: 'application/vnd.github+json', ...extra };
@@ -177,7 +179,8 @@ let knownTs = 0;              // 当前采用的数据版本时间
 let pending = [];             // 待提交的修改
 let flushing = false, flushTimer = 0, flushWaitStart = 0;
 let syncError = '';
-let loaded = false, loadError = false;
+let loaded = false, loadError = false, loadErrorDetail = '';
+const APP_VERSION = 'v7';
 let selectedId = null;
 let dragId = null;
 let refreshOpenView = null;   // 打开的列表弹窗，数据变化时刷新
@@ -429,6 +432,7 @@ async function poll() {
     }
   } catch (e) {
     if (accessDenied(e)) { lockOut(deniedMessage(e)); return; }
+    if (e.status === 403 && !e.rateLimited) { lockOut('这个令牌没有读取数据的权限（GitHub 返回 403）'); return; }
   }
   if (pending.length && !flushing && !flushTimer && !syncError) flush();
   updateSyncStatus();
@@ -442,6 +446,12 @@ async function initialLoad() {
   try { got = await ghGet(); }
   catch (e) {
     if (accessDenied(e)) { lockOut(deniedMessage(e)); return; }
+    if (e.status === 403 && !e.rateLimited) { lockOut('这个令牌没有读取数据的权限（GitHub 返回 403）'); return; }
+    loadErrorDetail =
+      e.rateLimited ? 'GitHub 请求太频繁，稍后会自动重试'
+      : e.status ? `GitHub 返回 ${e.status}${e.message ? '：' + e.message : ''}`
+      : '连不上 api.github.com（可能是网络问题，或者当前网络访问不了 GitHub）';
+    console.warn('[load] 读取失败', e);
   }
   if (!got) {
     loadError = true;
@@ -767,7 +777,7 @@ function updateHighlight() {
 function updateStats() {
   $('#stats').textContent = loaded ? `${state.people.length} 人 · ${state.relations.length} 条关系` : '';
   const hint = $('#empty-hint');
-  if (loadError) hint.textContent = '连不上 GitHub，正在重试…（检查一下网络）';
+  if (loadError) hint.textContent = `读取失败：${loadErrorDetail || '原因不明'} · 正在自动重试（${APP_VERSION}）`;
   else if (!loaded) hint.textContent = '正在从 GitHub 读取数据…';
   else if (!state.people.length) hint.textContent = '点右上角「新建」添加第一个人';
   else if (!state.relations.length) hint.textContent = '点右上角「新建 → 新建关系」把人连起来 · 拖动头像可以调整位置';
@@ -779,7 +789,7 @@ function updateSyncStatus() {
   const el = $('#sync');
   if (!el) return;
   let text, cls;
-  if (!loaded) { text = loadError ? '连接失败' : '读取中…'; cls = loadError ? 'err' : 'busy'; }
+  if (!loaded) { text = loadError ? '读取失败 · 点此重新输入令牌' : '读取中…'; cls = loadError ? 'err' : 'busy'; }
   else if (flushing) { text = '正在保存…'; cls = 'busy'; }
   else if (syncError) { text = `${syncError} · 点此重试`; cls = 'err'; }
   else if (pending.length) { text = '待保存…'; cls = 'busy'; }
@@ -1565,7 +1575,8 @@ function init() {
   document.addEventListener('gesturestart', e => e.preventDefault());
   if (!$('#sync')) $('.topbar').insertAdjacentHTML('beforeend', '<button type="button" id="sync" class="sync busy">读取中…</button>');
   $('#sync').onclick = () => {
-    if (syncError === '令牌无效或已过期') lockOut('令牌无效或已过期，请重新输入');
+    if (!loaded && loadError) lockOut();
+    else if (syncError === '令牌无效或已过期') lockOut('令牌无效或已过期，请重新输入');
     else if (syncError) { syncError = ''; flush(); }
   };
   $('#lock-ok').onclick = submitLock;
